@@ -2083,6 +2083,74 @@ mod tests {
         Ok(options)
     }
 
+    /// Compare RK3562 CPU and native-NPU single-row GQA decode at the actual
+    /// Qwen2.5-0.5B geometry. Run once with
+    /// OPEN_RKNPU2_RK3562_ATTENTION=cpu and once with =npu on the same board.
+    #[test]
+    #[cfg(rknpu_soc_rk3562)]
+    #[ignore = "requires RK3562 NPU access; run separately for CPU and NPU"]
+    fn rk3562_attention_decode_backend_bench() -> Result<()> {
+        use crate::npu::attention::cpu_attention;
+        use std::time::Instant;
+
+        let _lock = crate::validation::BoardLock::acquire()?;
+        let cache_dir = tempfile::tempdir()?;
+        let mut opts = options(cache_dir.path())?;
+        opts.context = 2112;
+        opts.chunk = 64;
+        let backend = Backend::new(&opts, 0)?;
+        let attention = backend.attention(14, 2, 64, 1.0 / 8.0)?;
+        attention.reserve(opts.context)?;
+        let key_value: Vec<f32> = (0..opts.context * 2 * 64)
+            .map(|i| ((i * 17 % 257) as f32 - 128.0) * 0.001)
+            .collect();
+        let values: Vec<f32> = (0..opts.context * 2 * 64)
+            .map(|i| ((i * 7 % 241) as f32 - 120.0) * 0.002)
+            .collect();
+        let query: Vec<f32> = (0..14 * 64)
+            .map(|i| ((i * 13 % 251) as f32 - 125.0) * 0.003)
+            .collect();
+        let current_key = vec![0.01; 2 * 64];
+        let current_value = vec![0.02; 2 * 64];
+        let mut output = vec![0.0; 14 * 64];
+        let route = if cpu_attention(1, 0) { "cpu" } else { "npu" };
+        println!("route={route}, shape=Qwen2.5-0.5B GQA(qh=14,kh=2,d=64)");
+
+        for context in [128usize, 256, 512, 1024, 1536, 1912, 2048] {
+            attention.reset()?;
+            attention.append(
+                &key_value[..context * 2 * 64],
+                &values[..context * 2 * 64],
+                context,
+                0,
+            )?;
+            let mut samples = Vec::with_capacity(33);
+            for iteration in 0..33 {
+                let start = Instant::now();
+                attention.run(
+                    &query,
+                    &current_key,
+                    &current_value,
+                    &mut output,
+                    1,
+                    context + iteration,
+                )?;
+                let elapsed = start.elapsed().as_secs_f64() * 1e6;
+                if iteration >= 3 {
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort_by(f64::total_cmp);
+            let median = samples[samples.len() / 2];
+            println!(
+                "context={context}, median_us={median:.1}, p10_us={:.1}, p90_us={:.1}",
+                samples[samples.len() / 10],
+                samples[samples.len() * 9 / 10]
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     #[cfg(not(rknpu_soc_rk3562))]
     fn paged_attention_checks_the_maximum_reachable_descriptor_geometry() -> Result<()> {
@@ -2585,10 +2653,9 @@ mod tests {
         Ok(())
     }
 
-    /// The RK3562 attention computes its steps on the CPU from a host copy
-    /// of K/V, and the reference of a row follows the backend that
-    /// `cpu_attention` picks for its step.  Every row is checked across
-    /// prefill chunks, decode steps, truncation and a reset.
+    /// Check every RK3562 attention row against a scalar reference. The route
+    /// follows `cpu_attention`: CPU reads the host K/V copy, while NPU uses
+    /// the resident cache. Covers prefill chunks, decode, truncation and reset.
     #[test]
     #[cfg(rknpu_soc_rk3562)]
     #[ignore = "requires RK3562 NPU access"]
@@ -2705,7 +2772,11 @@ mod tests {
                     .map(|position| (64, position))
                     .collect::<Vec<_>>(),
             )?;
-            assert_eq!((rows_checked.get(), native_rows.get()), (1171, 0));
+            let native_rows_expected = if cpu_attention(1, 0) { 0 } else { 1171 };
+            assert_eq!(
+                (rows_checked.get(), native_rows.get()),
+                (1171, native_rows_expected)
+            );
             // Cuts to a short prefix and to the first rows, a reset, and a
             // cut right after a prefill.
             attention.truncate(300)?;
@@ -2716,7 +2787,11 @@ mod tests {
             steps(&attention, &[(33, 0)])?;
             attention.truncate(5)?;
             steps(&attention, &[(1, 5)])?;
-            assert_eq!((rows_checked.get(), native_rows.get()), (1271, 0));
+            let native_rows_expected = if cpu_attention(1, 0) { 0 } else { 1271 };
+            assert_eq!(
+                (rows_checked.get(), native_rows.get()),
+                (1271, native_rows_expected)
+            );
         }
         Ok(())
     }

@@ -97,14 +97,44 @@ impl CpuKvCache {
     }
 }
 
-/// Whether a step of `rows` rows at `position` runs on the CPU.  The native
-/// RK3562 attention spends two blocking submits per query head and tile on
-/// a step, about a microsecond per query row and key row per layer; the CPU
-/// tiles take the same rows in a fraction of that at every step measured
-/// on the board, so every step runs on the CPU.
+/// Whether a step of `rows` rows at `position` runs on the CPU. Keep CPU as
+/// the default until the batched native path wins end-to-end on board; the
+/// environment override allows isolated CPU/NPU/hybrid A/B runs:
+///   - `cpu` (default): always run attention on CPU NEON
+///   - `npu`: always run attention on RK3562 NPU
+///   - `hybrid`: run prefill (`rows > 1`) and short decode (`position < min_k`)
+///     on CPU NEON, and long-context decode (`rows == 1 && position >= min_k &&
+///     position < 4096`) on RK3562 NPU (intended with `OPEN_RKNPU2_RK3562_SOFTMAX=dpu`).
 pub(super) fn cpu_attention(rows: usize, position: usize) -> bool {
-    let _ = (rows, position);
-    true
+    use std::sync::OnceLock;
+    #[derive(Copy, Clone)]
+    enum Mode {
+        Cpu,
+        Npu,
+        Hybrid(usize),
+    }
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    match *MODE.get_or_init(|| {
+        match std::env::var("OPEN_RKNPU2_RK3562_ATTENTION").as_deref() {
+            Ok("npu") => Mode::Npu,
+            Ok("hybrid") => {
+                let min_k = std::env::var("OPEN_RKNPU2_RK3562_HYBRID_MIN_K")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(512);
+                Mode::Hybrid(min_k)
+            }
+            Ok("cpu") | Err(_) => Mode::Cpu,
+            Ok(other) => {
+                eprintln!("unknown OPEN_RKNPU2_RK3562_ATTENTION={other:?}; using CPU attention");
+                Mode::Cpu
+            }
+        }
+    }) {
+        Mode::Cpu => true,
+        Mode::Npu => false,
+        Mode::Hybrid(min_k) => rows > 1 || position < min_k || position >= 4096,
+    }
 }
 
 /// Rows of one piece of a CPU attention step.  The softmax state of the
@@ -988,8 +1018,10 @@ impl Attention {
         Ok(Self {
             cache: Mutex::new(None),
             rk3562_cache: Some(Mutex::new(cache)),
-            // Steps run on the CPU read K/V from this copy; see cpu_attention.
-            cpu_cache: Some(Mutex::new(CpuKvCache::default())),
+            // Keep the host K/V copy whenever CPU or hybrid prefill/decode may run.
+            // Pure NPU A/B (`OPEN_RKNPU2_RK3562_ATTENTION=npu`) skips the second cache.
+            cpu_cache: (cpu_attention(1, 0) || cpu_attention(2, 0))
+                .then(|| Mutex::new(CpuKvCache::default())),
             query_heads,
             kv_heads,
             dimension,
@@ -1410,18 +1442,14 @@ impl Attention {
                     for h in 0..kh {
                         let dst = h * count * d;
                         let src = first * d;
-                        for (target, value) in khalf[dst..dst + count * d]
-                            .iter_mut()
-                            .zip(&host.key[h][src..src + count * d])
-                        {
-                            *target = f16::from_f32(*value).to_bits();
-                        }
-                        for (target, value) in vhalf[dst..dst + count * d]
-                            .iter_mut()
-                            .zip(&host.value[h][src..src + count * d])
-                        {
-                            *target = f16::from_f32(*value).to_bits();
-                        }
+                        pack_half(
+                            &host.key[h][src..src + count * d],
+                            &mut khalf[dst..dst + count * d],
+                        );
+                        pack_half(
+                            &host.value[h][src..src + count * d],
+                            &mut vhalf[dst..dst + count * d],
+                        );
                     }
                     top_up.push((khalf, vhalf));
                 }
